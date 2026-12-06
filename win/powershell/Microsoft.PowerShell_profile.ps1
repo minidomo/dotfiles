@@ -64,7 +64,8 @@ foreach ($c in @(
         @('fnm', 'completions', '--shell', 'powershell'),
         @('pnpm', 'completion', 'pwsh'),
         @('javm', 'completion', 'powershell'),
-        @('starship', 'init', 'powershell', '--print-full-init')
+        @('starship', 'init', 'powershell', '--print-full-init'),
+        @('zoxide', 'init', 'powershell') # last: wraps the prompt starship defines
     )) {
     $f = Get-ProfileCachedScript $c[0] $c[1..($c.Count - 1)]
     if ($f) { . $f }
