@@ -7,6 +7,11 @@ $script:WorkPromptIsAdmin = $IsWindows -and ([Security.Principal.WindowsPrincipa
     [Security.Principal.WindowsBuiltInRole]::Administrator)
 $script:WorkPromptLastHistoryId = -1
 $script:WorkPromptPink = "$([char]27)[38;5;218m"
+$script:WorkPromptStatusJob = $null      # running background `git status`
+$script:WorkPromptGitStatus = $null      # last result: Root, IsDirty, Ahead, Behind
+$script:WorkPromptRedrawing = $false     # prompt is being repainted by Invoke-WorkPromptIdle
+$script:WorkPromptLastSucceeded = $true  # kept for repaints, where $? no longer refers to the user's command
+$script:WorkPromptDuration = $null
 
 function Test-WorkPromptIsSameOrChildPath {
     param(
@@ -122,104 +127,200 @@ function Get-WorkPromptGitState {
     return $null
 }
 
+# Everything the prompt can read from .git without starting a process. Dirty and ahead/behind come from the
+# last background `git status` of this repository, so they can be one prompt stale until the repaint.
 function Get-WorkPromptGitInfo {
     param(
         [string]$Path
     )
-
-    if (-not $script:WorkPromptGitCommand) {
-        return $null
-    }
 
     $repositoryRoot = Get-WorkPromptRepositoryRoot -Path $Path
     if (-not $repositoryRoot) {
         return $null
     }
 
-    # --no-optional-locks: don't take index.lock and race with git commands running elsewhere.
-    $statusLines = & $script:WorkPromptGitCommand --no-optional-locks -C $repositoryRoot status --porcelain=v2 --branch 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $gitDir = Get-WorkPromptGitDir -RepositoryRoot $repositoryRoot
+    if (-not $gitDir) {
         return $null
     }
 
-    $info = [pscustomobject]@{
-        DisplayPath = Format-WorkPromptPath -Prefix (Split-Path -Leaf $repositoryRoot) -RelativePath ([System.IO.Path]::GetFullPath($Path).Substring($repositoryRoot.Length))
-        Branch      = 'HEAD'
-        Ahead       = 0
-        Behind      = 0
-        IsDirty     = $false
-        IsStashed   = $false
-        State       = $null
-    }
-    $oid = $null
+    # HEAD can be briefly missing while git rewrites it.
+    $head = try { [System.IO.File]::ReadAllText((Join-Path $gitDir 'HEAD')).Trim() } catch { '' }
+    $branch = if ($head.StartsWith('ref: refs/heads/')) { $head.Substring(16) }
+    elseif ($head.StartsWith('ref: ')) { $head.Substring(5) }
+    elseif ($head) { $head.Substring(0, [Math]::Min(7, $head.Length)) }
+    else { 'HEAD' }
 
-    foreach ($line in $statusLines) {
+    $status = $script:WorkPromptGitStatus
+    if ($status -and $status.Root -ne $repositoryRoot) {
+        $status = $null
+    }
+
+    return [pscustomobject]@{
+        Root        = $repositoryRoot
+        DisplayPath = Format-WorkPromptPath -Prefix (Split-Path -Leaf $repositoryRoot) -RelativePath ([System.IO.Path]::GetFullPath($Path).Substring($repositoryRoot.Length))
+        Branch      = $branch
+        State       = Get-WorkPromptGitState -GitDir $gitDir
+        # shortcut: stash lives in the common git dir, so linked worktrees never show ≡; read "commondir" if that matters.
+        IsStashed   = [System.IO.File]::Exists((Join-Path $gitDir 'logs/refs/stash'))
+        IsDirty     = [bool]$status.IsDirty
+        Ahead       = [int]$status.Ahead
+        Behind      = [int]$status.Behind
+    }
+}
+
+# Runs `git status` in the background so the prompt never waits for it: under some antivirus, starting git alone
+# takes ~200 ms. Replaces (kills) a run that's still going; with no -Root, only stops it.
+function Start-WorkPromptGitStatus {
+    param(
+        [string]$Root
+    )
+
+    $job = $script:WorkPromptStatusJob
+    if ($job) {
+        if (-not $job.Process.HasExited) {
+            $job.Process.Kill()
+        }
+
+        $job.Process.Dispose()
+        $script:WorkPromptStatusJob = $null
+    }
+
+    if (-not $Root -or -not $script:WorkPromptGitCommand) {
+        return
+    }
+
+    $startInfo = [System.Diagnostics.ProcessStartInfo]::new($script:WorkPromptGitCommand)
+    # --no-optional-locks: don't take index.lock and race with git commands running elsewhere.
+    foreach ($argument in '--no-optional-locks', '-C', $Root, 'status', '--porcelain=v2', '--branch') {
+        $startInfo.ArgumentList.Add($argument)
+    }
+    $startInfo.UseShellExecute = $false
+    $startInfo.CreateNoWindow = $true
+    $startInfo.RedirectStandardOutput = $true
+    $startInfo.RedirectStandardError = $true
+
+    $process = [System.Diagnostics.Process]::Start($startInfo)
+    $script:WorkPromptStatusJob = @{
+        Root    = $Root
+        Process = $process
+        Output  = $process.StandardOutput.ReadToEndAsync()
+        # Drained so git can't block on a full stderr pipe.
+        Errors  = $process.StandardError.ReadToEndAsync()
+    }
+}
+
+# Collects a finished background `git status`. Returns $true when the result changes what the prompt shows.
+function Receive-WorkPromptGitStatus {
+    $job = $script:WorkPromptStatusJob
+    if (-not $job -or -not $job.Output.IsCompleted) {
+        return $false
+    }
+
+    $script:WorkPromptStatusJob = $null
+    $job.Process.WaitForExit()
+    $exitCode = $job.Process.ExitCode
+    $job.Process.Dispose()
+    if ($exitCode -ne 0) {
+        return $false
+    }
+
+    $status = [pscustomobject]@{ Root = $job.Root; IsDirty = $false; Ahead = 0; Behind = 0 }
+
+    foreach ($line in $job.Output.Result.Split("`n")) {
         # Headers come first; any entry line (changed, untracked, conflicted) means dirty.
-        if (-not $line.StartsWith('#')) {
-            $info.IsDirty = $true
+        if ($line -and -not $line.StartsWith('#')) {
+            $status.IsDirty = $true
             break
         }
 
-        if ($line.StartsWith('# branch.oid ')) { $oid = $line.Substring(13) }
-        elseif ($line.StartsWith('# branch.head ')) { $info.Branch = $line.Substring(14) }
-        elseif ($line.StartsWith('# branch.ab ')) {
+        if ($line.StartsWith('# branch.ab ')) {
             $ab = $line.Split(' ')
-            $info.Ahead = [int]$ab[2].Substring(1)
-            $info.Behind = [int]$ab[3].Substring(1)
+            $status.Ahead = [int]$ab[2].Substring(1)
+            $status.Behind = [int]$ab[3].Substring(1)
         }
     }
 
-    if ($info.Branch -eq '(detached)' -and $oid -and $oid -ne '(initial)') {
-        $info.Branch = $oid.Substring(0, 7)
+    $previous = $script:WorkPromptGitStatus
+    $script:WorkPromptGitStatus = $status
+    return -not $previous -or $previous.Root -ne $status.Root -or $previous.IsDirty -ne $status.IsDirty -or
+        $previous.Ahead -ne $status.Ahead -or $previous.Behind -ne $status.Behind
+}
+
+# PSReadLine raises PowerShell.OnIdle every 300 ms while the input line is empty. Once the background
+# `git status` changes the prompt, repaint the status line in place.
+function Invoke-WorkPromptIdle {
+    if (-not (Receive-WorkPromptGitStatus)) {
+        return
     }
 
-    $gitDir = Get-WorkPromptGitDir -RepositoryRoot $repositoryRoot
-    if ($gitDir) {
-        $info.State = Get-WorkPromptGitState -GitDir $gitDir
-        # shortcut: stash lives in the common git dir, so linked worktrees never show ≡; read "commondir" if that matters.
-        $info.IsStashed = [System.IO.File]::Exists((Join-Path $gitDir 'logs/refs/stash'))
+    $script:WorkPromptRedrawing = $true
+    try {
+        # Explicit row: start at the status line, one above the ❯ line holding the cursor. Without it PSReadLine
+        # blanks ExtraPromptLineCount rows above, which would erase output that didn't end in a newline.
+        [Microsoft.PowerShell.PSConsoleReadLine]::InvokePrompt($null, $Host.UI.RawUI.CursorPosition.Y - 1)
     }
-
-    return $info
+    finally {
+        $script:WorkPromptRedrawing = $false
+    }
 }
 
 function prompt {
     $lastCommandSucceeded = $?
-    # git calls below overwrite $LASTEXITCODE; restore it so the user still sees their command's exit code.
-    $savedLastExitCode = $global:LASTEXITCODE
     $style = $PSStyle.Foreground
     $reset = $PSStyle.Reset
-
-    # https://learn.microsoft.com/en-us/windows/terminal/tutorials/new-tab-same-directory
     $loc = $executionContext.SessionState.Path.CurrentLocation
+    $redrawing = $script:WorkPromptRedrawing
     $out = ''
     $parts = [System.Collections.Generic.List[string]]::new()
 
-    # Windows Terminal shell integration: command marks on the scrollbar, Ctrl+Up/Down between prompts.
-    # https://learn.microsoft.com/en-us/windows/terminal/tutorials/shell-integration
-    $lastHistory = Get-History -Count 1
-    $isNewCommand = $lastHistory -and $lastHistory.Id -ne $script:WorkPromptLastHistoryId
-    if ($isNewCommand) {
-        $exitCode = if ($lastCommandSucceeded) { 0 } elseif ($savedLastExitCode) { $savedLastExitCode } else { 1 }
-        $out += "`e]133;D;$exitCode`a"
+    # A repaint only rewrites the visible text: no new marks, status or duration.
+    if (-not $redrawing) {
+        $script:WorkPromptLastSucceeded = $lastCommandSucceeded
+        $script:WorkPromptDuration = $null
+
+        # Windows Terminal shell integration: command marks on the scrollbar, Ctrl+Up/Down between prompts.
+        # https://learn.microsoft.com/en-us/windows/terminal/tutorials/shell-integration
+        $lastHistory = Get-History -Count 1
+        if ($lastHistory -and $lastHistory.Id -ne $script:WorkPromptLastHistoryId) {
+            $script:WorkPromptLastHistoryId = $lastHistory.Id
+            $exitCode = if ($lastCommandSucceeded) { 0 } elseif ($global:LASTEXITCODE) { $global:LASTEXITCODE } else { 1 }
+            $out += "`e]133;D;$exitCode`a"
+
+            # starship cmd_duration: once per command (not again on an empty Enter), min 2s, formatted like 1h2m3s.
+            $duration = $lastHistory.EndExecutionTime - $lastHistory.StartExecutionTime
+            if ($duration.TotalSeconds -ge 2) {
+                $durationText = "$($duration.Seconds)s"
+                if ($duration.TotalMinutes -ge 1) { $durationText = "$($duration.Minutes)m$durationText" }
+                if ($duration.TotalHours -ge 1) { $durationText = "$($duration.Hours)h$durationText" }
+                if ($duration.TotalDays -ge 1) { $durationText = "$($duration.Days)d$durationText" }
+                $script:WorkPromptDuration = $durationText
+            }
+        }
+        elseif ($script:WorkPromptLastHistoryId -ne -1) {
+            # Empty Enter or Ctrl+C: close the previous mark without a status.
+            $out += "`e]133;D`a"
+        }
+        $out += "`e]133;A`a"
+
+        # https://learn.microsoft.com/en-us/windows/terminal/tutorials/new-tab-same-directory
+        if ($loc.Provider.Name -eq 'FileSystem') {
+            $out += "$([char]27)]9;9;`"$($loc.ProviderPath)`"$([char]27)\"
+        }
+        $out += "`r`n"
+
+        # Keep a result that finished while the user was typing before replacing the run.
+        $null = Receive-WorkPromptGitStatus
     }
-    elseif ($script:WorkPromptLastHistoryId -ne -1) {
-        # Empty Enter or Ctrl+C: close the previous mark without a status.
-        $out += "`e]133;D`a"
-    }
-    $out += "`e]133;A`a"
 
     # starship username module: only shown when elevated.
     if ($script:WorkPromptIsAdmin) {
         $parts.Add("$($PSStyle.Bold)$($style.Red)$env:USERNAME$reset in")
     }
 
-    if ($loc.Provider.Name -eq 'FileSystem') {
-        $out += "$([char]27)]9;9;`"$($loc.ProviderPath)`"$([char]27)\"
-        $git = Get-WorkPromptGitInfo -Path $loc.ProviderPath
-    }
-    else {
-        $git = $null
+    $git = if ($loc.Provider.Name -eq 'FileSystem') { Get-WorkPromptGitInfo -Path $loc.ProviderPath }
+    if (-not $redrawing) {
+        Start-WorkPromptGitStatus -Root $git.Root
     }
 
     if ($git) {
@@ -243,25 +344,19 @@ function prompt {
         $parts.Add("$($style.Blue)$($loc.Path)$reset")
     }
 
-    # starship cmd_duration: once per command (not again on an empty Enter), min 2s, formatted like 1h2m3s.
-    if ($isNewCommand) {
-        $script:WorkPromptLastHistoryId = $lastHistory.Id
-        $duration = $lastHistory.EndExecutionTime - $lastHistory.StartExecutionTime
-
-        if ($duration.TotalSeconds -ge 2) {
-            $durationText = "$($duration.Seconds)s"
-            if ($duration.TotalMinutes -ge 1) { $durationText = "$($duration.Minutes)m$durationText" }
-            if ($duration.TotalHours -ge 1) { $durationText = "$($duration.Hours)h$durationText" }
-            if ($duration.TotalDays -ge 1) { $durationText = "$($duration.Days)d$durationText" }
-            $parts.Add("$($style.Yellow)$durationText$reset")
-        }
+    if ($script:WorkPromptDuration) {
+        $parts.Add("$($style.Yellow)$script:WorkPromptDuration$reset")
     }
 
     $venv = if ($env:VIRTUAL_ENV) { "$($style.BrightBlack)$(Split-Path -Leaf $env:VIRTUAL_ENV)$reset " }
-    $promptColor = if ($lastCommandSucceeded) { $style.Magenta } else { $style.Red }
+    $promptColor = if ($script:WorkPromptLastSucceeded) { $style.Magenta } else { $style.Red }
 
-    $global:LASTEXITCODE = $savedLastExitCode
-    return "$out`r`n$($parts -join ' ')`r`n$venv$promptColor❯$reset `e]133;B`a"
+    if ($redrawing) {
+        # `e[K clears what's left of a longer previous status line.
+        return "$($parts -join ' ')`e[K`r`n$venv$promptColor❯$reset "
+    }
+
+    return "$out$($parts -join ' ')`r`n$venv$promptColor❯$reset `e]133;B`a"
 }
 
 # Shell integration "command executed" mark (133;C), emitted once PSReadLine has accepted the whole input.
@@ -272,6 +367,23 @@ if ($function:PSConsoleHostReadLine -and -not $global:WorkPromptOriginalReadLine
     $global:WorkPromptOriginalReadLine = $function:PSConsoleHostReadLine
     Set-Item -Path function:global:PSConsoleHostReadLine -Value ([scriptblock]::Create(
             '$line = & $global:WorkPromptOriginalReadLine; [Console]::Write("`e]133;C`a"); $line'))
+}
+
+# Repaints come from PSReadLine's idle event, so there's nothing to subscribe without PSReadLine.
+# Event actions run in their own module (closures and -MessageData don't reach them), so look this one up by name.
+if (Get-Module PSReadLine) {
+    $script:WorkPromptIdleJob = Register-EngineEvent -SourceIdentifier PowerShell.OnIdle -Action {
+        & (Get-Module work-prompt) { Invoke-WorkPromptIdle }
+    }
+}
+
+$ExecutionContext.SessionState.Module.OnRemove = {
+    Start-WorkPromptGitStatus
+    if ($script:WorkPromptIdleJob) {
+        Get-EventSubscriber | Where-Object Action -EQ $script:WorkPromptIdleJob |
+            ForEach-Object { Unregister-Event -SubscriptionId $_.SubscriptionId }
+        Remove-Job $script:WorkPromptIdleJob -Force
+    }
 }
 
 #endregion Native prompt
