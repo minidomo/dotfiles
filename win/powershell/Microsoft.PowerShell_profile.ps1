@@ -72,7 +72,7 @@ foreach ($c in @(
 }
 
 # Per-session output (temp paths), so these can't be cached.
-fnm env --corepack-enabled | Out-String | Invoke-Expression
+fnm env | Out-String | Invoke-Expression
 Invoke-Expression "$(javm init pwsh)"
 
 # Replaces `fnm env --use-on-cd`, which only hooks the `cd` alias; this also fires for z, pushd, etc.
