@@ -35,17 +35,39 @@ function Invoke-Starship-PreCommand {
     $host.ui.Write($prompt)
 }
 
-gh completion -s powershell | Out-String | Invoke-Expression
-just --completions powershell | Out-String | Invoke-Expression
-rustup completions powershell | Out-String | Invoke-Expression
-task --completion powershell | Out-String | Invoke-Expression
-minikube completion powershell | Out-String | Invoke-Expression
-kubectl completion powershell | Out-String | Invoke-Expression
-docker completion powershell | Out-String | Invoke-Expression
+# Static init/completion scripts are cached: spawning every tool on each startup costs ~1s.
+# A cache entry is regenerated when its exe is newer; delete the folder to force a refresh.
+$ProfileCache = Join-Path $env:LOCALAPPDATA 'pwsh-profile-cache'
+$null = New-Item -ItemType Directory -Force $ProfileCache
 
-fnm completions --shell powershell | Out-String | Invoke-Expression
+function Get-ProfileCachedScript([string]$Tool, [string[]]$ToolArgs) {
+    $exe = Get-Command $Tool -CommandType Application -ErrorAction Ignore | Select-Object -First 1
+    if (!$exe) { return } # tool not installed: skip instead of erroring on every startup
+    $file = Join-Path $ProfileCache "$Tool $($ToolArgs -join ' ').ps1"
+    if (!(Test-Path $file) -or (Get-Item $file).LastWriteTime -lt (Get-Item $exe.Source).LastWriteTime) {
+        $script = & $exe.Source @ToolArgs | Out-String
+        if ($LASTEXITCODE -ne 0) { return }
+        Set-Content $file $script -Encoding utf8
+    }
+    $file
+}
+
+# Dot-sourced at top level (not inside the function) so their definitions land in global scope.
+foreach ($c in @(
+        @('gh', 'completion', '-s', 'powershell'),
+        @('just', '--completions', 'powershell'),
+        @('rustup', 'completions', 'powershell'),
+        @('task', '--completion', 'powershell'),
+        @('minikube', 'completion', 'powershell'),
+        @('kubectl', 'completion', 'powershell'),
+        @('docker', 'completion', 'powershell'),
+        @('fnm', 'completions', '--shell', 'powershell'),
+        @('pnpm', 'completion', 'pwsh'),
+        @('starship', 'init', 'powershell', '--print-full-init')
+    )) {
+    $f = Get-ProfileCachedScript $c[0] $c[1..($c.Count - 1)]
+    if ($f) { . $f }
+}
+
+# Per-session output (temp paths), so this can't be cached.
 fnm env --use-on-cd --corepack-enabled | Out-String | Invoke-Expression
-
-pnpm completion pwsh | Out-String | Invoke-Expression
-
-Invoke-Expression (&starship init powershell)
