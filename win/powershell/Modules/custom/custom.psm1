@@ -5,22 +5,10 @@ function Test-Port {
         [int]$Port
     )
 
-    $res = netstat -ano | Out-String
-    $lines = $res -split "[\r\n]+"
-    $found = $false
-
-    foreach ($line in $lines) {
-        $parts = $line.Trim() -split "\s+"
-
-        if ([regex]::Matches($parts[1], "$Port$")) {
-            Write-Output $line
-            $found = $true
-        }
-    }
-
-    if (!$found) {
-        Write-Output "Found nothing for port $Port"
-    }
+    @(Get-NetTCPConnection -LocalPort $Port -ErrorAction Ignore) +
+    @(Get-NetUDPEndpoint -LocalPort $Port -ErrorAction Ignore) |
+        Select-Object LocalAddress, LocalPort, State, OwningProcess,
+            @{ n = 'Process'; e = { (Get-Process -Id $_.OwningProcess -ErrorAction Ignore).Name } }
 }
 
 function Invoke-RemoteScript {
