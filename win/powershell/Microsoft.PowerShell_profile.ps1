@@ -15,7 +15,13 @@ Set-PSReadLineKeyHandler -Key Ctrl+r -BriefDescription FzfHistory -ScriptBlock {
 Set-PSReadLineKeyHandler -Key Ctrl+t -BriefDescription FzfProvider -ScriptBlock { Import-PsFzf; Invoke-FzfPsReadlineHandlerProvider }
 Set-PSReadLineKeyHandler -Key Alt+c -BriefDescription FzfSetLocation -ScriptBlock { Import-PsFzf; Invoke-FzfPsReadlineHandlerSetLocation }
 
-Import-Module posh-git
+# posh-git costs ~450ms at startup and starship draws the prompt, so load it on the first git <Tab>.
+# Its import registers its own completer; this first request is re-run through it.
+Register-ArgumentCompleter -Native -CommandName git, tgit, gitk -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    Import-Module posh-git -Global
+    (TabExpansion2 $commandAst.ToString() ($cursorPosition - $commandAst.Extent.StartOffset)).CompletionMatches
+}
 Import-Module custom -Force
 # Import-Module work-prompt -Force
 
