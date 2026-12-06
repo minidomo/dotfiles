@@ -72,5 +72,12 @@ foreach ($c in @(
 }
 
 # Per-session output (temp paths), so these can't be cached.
-fnm env --use-on-cd --corepack-enabled | Out-String | Invoke-Expression
+fnm env --corepack-enabled | Out-String | Invoke-Expression
 Invoke-Expression "$(javm init pwsh)"
+
+# Replaces `fnm env --use-on-cd`, which only hooks the `cd` alias; this also fires for z, pushd, etc.
+$ExecutionContext.InvokeCommand.LocationChangedAction = {
+    if ((Test-Path .nvmrc) -or (Test-Path .node-version) -or (Test-Path package.json)) {
+        fnm use --silent-if-unchanged
+    }
+}
