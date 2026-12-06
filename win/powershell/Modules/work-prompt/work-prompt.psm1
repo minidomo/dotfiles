@@ -1,13 +1,12 @@
 #region Native prompt
+# Mimics starship's "pure" preset (~/.config/starship.toml) without needing starship.
 
-$script:WorkPromptGitChecked = $false
-$script:WorkPromptGitCommand = $null
-$script:WorkPromptHomePath = if ($HOME) {
-    [System.IO.Path]::GetFullPath($HOME)
-}
-else {
-    $null
-}
+$script:WorkPromptGitCommand = (Get-Command git -CommandType Application -ErrorAction Ignore | Select-Object -First 1).Source
+$script:WorkPromptHomePath = if ($HOME) { [System.IO.Path]::GetFullPath($HOME) }
+$script:WorkPromptIsAdmin = $IsWindows -and ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+$script:WorkPromptLastHistoryId = -1
+$script:WorkPromptPink = "$([char]27)[38;5;218m"
 
 function Test-WorkPromptIsSameOrChildPath {
     param(
@@ -28,37 +27,18 @@ function Test-WorkPromptIsSameOrChildPath {
     }
 
     $nextChar = $Path[$BasePath.Length]
-    
     return $nextChar -eq '\' -or $nextChar -eq '/'
 }
 
-function Get-WorkPromptSegments {
+# Starship directory defaults: prefix (~, repo name or drive) plus segments, truncated to the last 3, no truncation symbol.
+function Format-WorkPromptPath {
     param(
-        [string]$Path
+        [string]$Prefix,
+        [string]$RelativePath
     )
 
-    $segments = [System.Collections.Generic.List[string]]::new()
-
-    foreach ($segment in ($Path -split '[\\/]')) {
-        if ($segment) {
-            [void]$segments.Add($segment)
-        }
-    }
-
-    return $segments.ToArray()
-}
-
-function Get-WorkPromptLastSegments {
-    param(
-        [string[]]$Segments,
-        [int]$Count
-    )
-
-    if ($Segments.Count -le $Count) {
-        return ($Segments -join '/')
-    }
-
-    return ($Segments[($Segments.Count - $Count)..($Segments.Count - 1)] -join '/')
+    $segments = @($Prefix) + @(($RelativePath -split '[\\/]').Where({ $_ }))
+    return ($segments | Select-Object -Last 3) -join '/'
 }
 
 function Get-WorkPromptPathDisplay {
@@ -69,75 +49,18 @@ function Get-WorkPromptPathDisplay {
     $fullPath = [System.IO.Path]::GetFullPath($Path)
 
     if (Test-WorkPromptIsSameOrChildPath -Path $fullPath -BasePath $script:WorkPromptHomePath) {
-        if ($fullPath.Length -eq $script:WorkPromptHomePath.Length) {
-            return '~'
-        }
-
-        $relativePath = $fullPath.Substring($script:WorkPromptHomePath.Length).TrimStart('\', '/')
-        $segments = Get-WorkPromptSegments -Path $relativePath
-
-        if ($segments.Count -le 2) {
-            return "~/$($segments -join '/')"
-        }
-
-        return Get-WorkPromptLastSegments -Segments $segments -Count 3
+        return Format-WorkPromptPath -Prefix '~' -RelativePath $fullPath.Substring($script:WorkPromptHomePath.Length)
     }
 
     $root = [System.IO.Path]::GetPathRoot($fullPath)
-    $rootDisplay = "$($root.TrimEnd('\', '/'))/"
     $relativePath = $fullPath.Substring($root.Length)
+    $root = $root.TrimEnd('\', '/')
 
     if ([string]::IsNullOrEmpty($relativePath)) {
-        return $rootDisplay
+        return "$root/"
     }
 
-    $segments = Get-WorkPromptSegments -Path $relativePath
-    if ($segments.Count -le 2) {
-        return "$rootDisplay$($segments -join '/')"
-    }
-
-    return Get-WorkPromptLastSegments -Segments $segments -Count 3
-}
-
-function Get-WorkPromptGitCommand {
-    if (-not $script:WorkPromptGitChecked) {
-        $command = Get-Command git -CommandType Application -ErrorAction Ignore | Select-Object -First 1
-
-        if ($command) {
-            $script:WorkPromptGitCommand = $command.Source
-        }
-
-        $script:WorkPromptGitChecked = $true
-    }
-
-    return $script:WorkPromptGitCommand
-}
-
-function Get-WorkPromptGitPathDisplay {
-    param(
-        [string]$Path,
-        [string]$RepositoryRoot
-    )
-
-    $fullPath = [System.IO.Path]::GetFullPath($Path)
-    $fullRepositoryRoot = [System.IO.Path]::GetFullPath($RepositoryRoot)
-    $segments = [System.Collections.Generic.List[string]]::new()
-
-    [void]$segments.Add((Split-Path -Leaf $fullRepositoryRoot))
-
-    if ($fullPath.Length -gt $fullRepositoryRoot.Length) {
-        $relativePath = $fullPath.Substring($fullRepositoryRoot.Length).TrimStart('\', '/')
-
-        foreach ($segment in (Get-WorkPromptSegments -Path $relativePath)) {
-            [void]$segments.Add($segment)
-        }
-    }
-
-    if ($segments.Count -le 3) {
-        return ($segments -join '/')
-    }
-
-    return Get-WorkPromptLastSegments -Segments $segments.ToArray() -Count 3
+    return Format-WorkPromptPath -Prefix $root -RelativePath $relativePath
 }
 
 function Get-WorkPromptRepositoryRoot {
@@ -158,13 +81,53 @@ function Get-WorkPromptRepositoryRoot {
     return $null
 }
 
+function Get-WorkPromptGitDir {
+    param(
+        [string]$RepositoryRoot
+    )
+
+    $dotGit = Join-Path $RepositoryRoot '.git'
+    if (Test-Path -LiteralPath $dotGit -PathType Container) {
+        return $dotGit
+    }
+
+    # Worktrees and submodules use a ".git" file containing "gitdir: <path>".
+    $line = Get-Content -LiteralPath $dotGit -TotalCount 1 -ErrorAction Ignore
+    if ($line -match '^gitdir:\s*(.+)$') {
+        return [System.IO.Path]::GetFullPath($Matches[1], $RepositoryRoot)
+    }
+
+    return $null
+}
+
+# Starship git_state: "REBASING 1/3", "MERGING", ...
+function Get-WorkPromptGitState {
+    param(
+        [string]$GitDir
+    )
+
+    foreach ($rebase in @(@('rebase-merge', 'msgnum', 'end'), @('rebase-apply', 'next', 'last'))) {
+        $rebaseDir = Join-Path $GitDir $rebase[0]
+        if (Test-Path -LiteralPath $rebaseDir) {
+            $current = Get-Content -LiteralPath (Join-Path $rebaseDir $rebase[1]) -TotalCount 1 -ErrorAction Ignore
+            $total = Get-Content -LiteralPath (Join-Path $rebaseDir $rebase[2]) -TotalCount 1 -ErrorAction Ignore
+            return $(if ($current -and $total) { "REBASING $current/$total" } else { 'REBASING' })
+        }
+    }
+
+    if (Test-Path -LiteralPath (Join-Path $GitDir 'MERGE_HEAD')) { return 'MERGING' }
+    if (Test-Path -LiteralPath (Join-Path $GitDir 'CHERRY_PICK_HEAD')) { return 'CHERRY-PICKING' }
+    if (Test-Path -LiteralPath (Join-Path $GitDir 'REVERT_HEAD')) { return 'REVERTING' }
+    if (Test-Path -LiteralPath (Join-Path $GitDir 'BISECT_LOG')) { return 'BISECTING' }
+    return $null
+}
+
 function Get-WorkPromptGitInfo {
     param(
         [string]$Path
     )
 
-    $gitCommand = Get-WorkPromptGitCommand
-    if (-not $gitCommand) {
+    if (-not $script:WorkPromptGitCommand) {
         return $null
     }
 
@@ -173,79 +136,119 @@ function Get-WorkPromptGitInfo {
         return $null
     }
 
-    $statusLines = & $gitCommand -C $repositoryRoot status --porcelain=v2 --branch 2>$null
+    # --no-optional-locks: don't take index.lock and race with git commands running elsewhere.
+    $statusLines = & $script:WorkPromptGitCommand --no-optional-locks -C $repositoryRoot status --porcelain=v2 --branch 2>$null
     if ($LASTEXITCODE -ne 0) {
         return $null
     }
 
-    $branch = 'HEAD'
-    $isDirty = $false
+    $info = [pscustomobject]@{
+        DisplayPath = Format-WorkPromptPath -Prefix (Split-Path -Leaf $repositoryRoot) -RelativePath ([System.IO.Path]::GetFullPath($Path).Substring($repositoryRoot.Length))
+        Branch      = 'HEAD'
+        Ahead       = 0
+        Behind      = 0
+        IsDirty     = $false
+        IsStashed   = $false
+        State       = $null
+    }
+    $oid = $null
 
     foreach ($line in $statusLines) {
-        if ($line.StartsWith('# branch.head ')) {
-            $branch = $line.Substring(14)
-
-            if ($branch -eq '(detached)') {
-                $branch = 'HEAD'
-            }
-
-            continue
-        }
-
+        # Headers come first; any entry line (changed, untracked, conflicted) means dirty.
         if (-not $line.StartsWith('#')) {
-            $isDirty = $true
+            $info.IsDirty = $true
             break
         }
+
+        if ($line.StartsWith('# branch.oid ')) { $oid = $line.Substring(13) }
+        elseif ($line.StartsWith('# branch.head ')) { $info.Branch = $line.Substring(14) }
+        elseif ($line.StartsWith('# branch.ab ')) {
+            $ab = $line.Split(' ')
+            $info.Ahead = [int]$ab[2].Substring(1)
+            $info.Behind = [int]$ab[3].Substring(1)
+        }
     }
 
-    $dirtyMarker = if ($isDirty) { '*' } else { '' }
-    $displayPath = Get-WorkPromptGitPathDisplay -Path $Path -RepositoryRoot $repositoryRoot
-
-    return [pscustomobject]@{
-        DisplayPath = $displayPath
-        Branch      = $branch
-        DirtyMarker = $dirtyMarker
+    if ($info.Branch -eq '(detached)' -and $oid -and $oid -ne '(initial)') {
+        $info.Branch = $oid.Substring(0, 7)
     }
+
+    $gitDir = Get-WorkPromptGitDir -RepositoryRoot $repositoryRoot
+    if ($gitDir) {
+        $info.State = Get-WorkPromptGitState -GitDir $gitDir
+        # shortcut: stash lives in the common git dir, so linked worktrees never show ≡; read "commondir" if that matters.
+        $info.IsStashed = [System.IO.File]::Exists((Join-Path $gitDir 'logs/refs/stash'))
+    }
+
+    return $info
 }
 
 function prompt {
     $lastCommandSucceeded = $?
-    
+    # git calls below overwrite $LASTEXITCODE; restore it so the user still sees their command's exit code.
+    $savedLastExitCode = $global:LASTEXITCODE
+    $style = $PSStyle.Foreground
+    $reset = $PSStyle.Reset
+
     # https://learn.microsoft.com/en-us/windows/terminal/tutorials/new-tab-same-directory
     $loc = $executionContext.SessionState.Path.CurrentLocation
-    $out = ""
+    $out = ''
+    $parts = [System.Collections.Generic.List[string]]::new()
+
+    # starship username module: only shown when elevated.
+    if ($script:WorkPromptIsAdmin) {
+        $parts.Add("$($PSStyle.Bold)$($style.Red)$env:USERNAME$reset in")
+    }
 
     if ($loc.Provider.Name -eq 'FileSystem') {
         $out += "$([char]27)]9;9;`"$($loc.ProviderPath)`"$([char]27)\"
-
-        $gitInfo = Get-WorkPromptGitInfo -Path $loc.ProviderPath
-
-        if ($gitInfo) {
-            $display = @(
-                "$($PSStyle.Foreground.Blue)$($gitInfo.DisplayPath)$($PSStyle.Reset)"
-                "$($PSStyle.Foreground.BrightBlack) $($gitInfo.Branch)$($PSStyle.Reset)"
-                if ($gitInfo.DirtyMarker) {
-                    "$($PSStyle.Foreground.Yellow)$($gitInfo.DirtyMarker)$($PSStyle.Reset)"
-                }
-            ) -join ''
-        }
-        else {
-            $display = "$($PSStyle.Foreground.Blue)$(Get-WorkPromptPathDisplay -Path $loc.ProviderPath)$($PSStyle.Reset)"
-        }
+        $git = Get-WorkPromptGitInfo -Path $loc.ProviderPath
     }
     else {
-        $display = "$($PSStyle.Foreground.Blue)$($loc.Path)$($PSStyle.Reset)"
+        $git = $null
     }
 
-    $promptColor = if ($lastCommandSucceeded) {
-        $PSStyle.Foreground.Magenta
+    if ($git) {
+        $parts.Add("$($style.Blue)$($git.DisplayPath)$reset")
+        $parts.Add("$($style.BrightBlack)$($git.Branch)$reset$(if ($git.IsDirty) { "$script:WorkPromptPink*$reset" })")
+
+        if ($git.State) {
+            $parts.Add("($($style.BrightBlack)$($git.State)$reset)")
+        }
+
+        $arrows = if ($git.Ahead -and $git.Behind) { '⇕' } elseif ($git.Ahead) { '⇡' } elseif ($git.Behind) { '⇣' }
+        if ($git.IsStashed) { $arrows += '≡' }
+        if ($arrows) {
+            $parts.Add("$($style.Cyan)$arrows$reset")
+        }
+    }
+    elseif ($loc.Provider.Name -eq 'FileSystem') {
+        $parts.Add("$($style.Blue)$(Get-WorkPromptPathDisplay -Path $loc.ProviderPath)$reset")
     }
     else {
-        $PSStyle.Foreground.Red
+        $parts.Add("$($style.Blue)$($loc.Path)$reset")
     }
 
-    $out += "`r`n$display`r`n$promptColor❯$($PSStyle.Reset) "
-    return $out
+    # starship cmd_duration: once per command (not again on an empty Enter), min 2s, formatted like 1h2m3s.
+    $lastHistory = Get-History -Count 1
+    if ($lastHistory -and $lastHistory.Id -ne $script:WorkPromptLastHistoryId) {
+        $script:WorkPromptLastHistoryId = $lastHistory.Id
+        $duration = $lastHistory.EndExecutionTime - $lastHistory.StartExecutionTime
+
+        if ($duration.TotalSeconds -ge 2) {
+            $durationText = "$($duration.Seconds)s"
+            if ($duration.TotalMinutes -ge 1) { $durationText = "$($duration.Minutes)m$durationText" }
+            if ($duration.TotalHours -ge 1) { $durationText = "$($duration.Hours)h$durationText" }
+            if ($duration.TotalDays -ge 1) { $durationText = "$($duration.Days)d$durationText" }
+            $parts.Add("$($style.Yellow)$durationText$reset")
+        }
+    }
+
+    $venv = if ($env:VIRTUAL_ENV) { "$($style.BrightBlack)$(Split-Path -Leaf $env:VIRTUAL_ENV)$reset " }
+    $promptColor = if ($lastCommandSucceeded) { $style.Magenta } else { $style.Red }
+
+    $global:LASTEXITCODE = $savedLastExitCode
+    return "$out`r`n$($parts -join ' ')`r`n$venv$promptColor❯$reset "
 }
 
 #endregion Native prompt
