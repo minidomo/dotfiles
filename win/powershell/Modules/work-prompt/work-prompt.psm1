@@ -195,6 +195,20 @@ function prompt {
     $out = ''
     $parts = [System.Collections.Generic.List[string]]::new()
 
+    # Windows Terminal shell integration: command marks on the scrollbar, Ctrl+Up/Down between prompts.
+    # https://learn.microsoft.com/en-us/windows/terminal/tutorials/shell-integration
+    $lastHistory = Get-History -Count 1
+    $isNewCommand = $lastHistory -and $lastHistory.Id -ne $script:WorkPromptLastHistoryId
+    if ($isNewCommand) {
+        $exitCode = if ($lastCommandSucceeded) { 0 } elseif ($savedLastExitCode) { $savedLastExitCode } else { 1 }
+        $out += "`e]133;D;$exitCode`a"
+    }
+    elseif ($script:WorkPromptLastHistoryId -ne -1) {
+        # Empty Enter or Ctrl+C: close the previous mark without a status.
+        $out += "`e]133;D`a"
+    }
+    $out += "`e]133;A`a"
+
     # starship username module: only shown when elevated.
     if ($script:WorkPromptIsAdmin) {
         $parts.Add("$($PSStyle.Bold)$($style.Red)$env:USERNAME$reset in")
@@ -230,8 +244,7 @@ function prompt {
     }
 
     # starship cmd_duration: once per command (not again on an empty Enter), min 2s, formatted like 1h2m3s.
-    $lastHistory = Get-History -Count 1
-    if ($lastHistory -and $lastHistory.Id -ne $script:WorkPromptLastHistoryId) {
+    if ($isNewCommand) {
         $script:WorkPromptLastHistoryId = $lastHistory.Id
         $duration = $lastHistory.EndExecutionTime - $lastHistory.StartExecutionTime
 
@@ -248,7 +261,17 @@ function prompt {
     $promptColor = if ($lastCommandSucceeded) { $style.Magenta } else { $style.Red }
 
     $global:LASTEXITCODE = $savedLastExitCode
-    return "$out`r`n$($parts -join ' ')`r`n$venv$promptColor❯$reset "
+    return "$out`r`n$($parts -join ' ')`r`n$venv$promptColor❯$reset `e]133;B`a"
+}
+
+# Shell integration "command executed" mark (133;C), emitted once PSReadLine has accepted the whole input.
+# Wrapping PSConsoleHostReadLine (as VS Code does) rather than binding Enter: multi-line continuations and custom Enter bindings stay correct.
+# The wrapper is built unbound from this module: Remove-Module (and Import-Module -Force) deletes module-defined
+# global functions, which would take PSReadLine down with it. Installed once per session.
+if ($function:PSConsoleHostReadLine -and -not $global:WorkPromptOriginalReadLine) {
+    $global:WorkPromptOriginalReadLine = $function:PSConsoleHostReadLine
+    Set-Item -Path function:global:PSConsoleHostReadLine -Value ([scriptblock]::Create(
+            '$line = & $global:WorkPromptOriginalReadLine; [Console]::Write("`e]133;C`a"); $line'))
 }
 
 #endregion Native prompt
