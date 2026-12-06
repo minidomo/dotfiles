@@ -14,7 +14,10 @@ function Test-Port {
 function Invoke-RemoteScript {
     param(
         [Parameter(Mandatory)]
-        [String]$Url
+        [String]$Url,
+
+        [Parameter(ValueFromRemainingArguments)]
+        [object[]]$ScriptArgs
     )
 
     $content = (Invoke-WebRequest $Url.Trim()).Content
@@ -22,7 +25,8 @@ function Invoke-RemoteScript {
     # some scripts might have UTF-8 BOM at the start
     $content = $content.TrimStart([char]0xFEFF)
     
-    Invoke-Expression $content
+    # child scope instead of iex: no leaking into caller, and accepts arguments
+    & ([scriptblock]::Create($content)) @ScriptArgs
 }
 
 function Optimize-Path {
