@@ -30,7 +30,60 @@ function Invoke-RemoteScript {
 }
 
 function Optimize-Path {
-    Invoke-RemoteScript "https://raw.githubusercontent.com/jonasgeiler/pathix/0dfc68071f9494c6a7e8cf13eace712902eb743b/pathix.ps1"
+    # Machine first: it precedes User in lookup order, so user entries already in Machine are dead weight
+    $keys = [ordered]@{
+        Machine = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+        User    = 'HKCU:\Environment'
+    }
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $changes = [ordered]@{}
+
+    foreach ($scope in $keys.Keys) {
+        # raw value keeps %VAR% entries unexpanded
+        $raw = (Get-Item $keys[$scope]).GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+        Write-Host "$scope PATH:" -ForegroundColor Cyan
+
+        $kept = foreach ($entry in $raw -split ';') {
+            $entry = $entry.Trim()
+            if (!$entry) { continue }
+
+            $full = [Environment]::ExpandEnvironmentVariables($entry)
+            $reason = if (!(Test-Path -LiteralPath $full -PathType Container)) { 'missing' }
+                      elseif (!$seen.Add($full.TrimEnd('\'))) { 'duplicate' }
+
+            if ($reason) { Write-Host "  - $entry ($reason)" -ForegroundColor Red }
+            else { $entry }
+        }
+
+        $new = $kept -join ';'
+        if ($new -ne $raw) { $changes[$scope] = $new }
+        else { Write-Host '  nothing to change' -ForegroundColor Green }
+    }
+
+    if (!$changes.Count) { return }
+    if ((Read-Host 'Apply these changes? [y/N]') -ne 'y') { return }
+
+    $backupDir = Join-Path $env:LOCALAPPDATA 'PathBackups'
+    New-Item -ItemType Directory -Force $backupDir | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+
+    foreach ($scope in $changes.Keys) {
+        $file = Join-Path $backupDir "$stamp-$scope.reg"
+        reg export ($keys[$scope] -replace ':') $file /y | Out-Null
+        if ($LASTEXITCODE) { throw "Backup of $scope PATH failed; nothing was changed for $scope." }
+        Write-Host "Backup: $file (restore with: reg import `"$file`")" -ForegroundColor Yellow
+
+        try {
+            Set-ItemProperty $keys[$scope] -Name Path -Value $changes[$scope] -Type ExpandString -ErrorAction Stop
+            Write-Host "$scope PATH updated." -ForegroundColor Green
+        }
+        catch {
+            Write-Warning "$scope PATH not updated (Machine needs an elevated shell): $_"
+        }
+    }
+
+    # SetEnvironmentVariable broadcasts WM_SETTINGCHANGE, so new processes pick up the change without logoff
+    [Environment]::SetEnvironmentVariable('OptimizePathRefresh', $null, 'User')
 }
 
 function Set-EnvVar {
