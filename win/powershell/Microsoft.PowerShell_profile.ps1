@@ -63,11 +63,13 @@ foreach ($c in @(
         @('docker', 'completion', 'powershell'),
         @('fnm', 'completions', '--shell', 'powershell'),
         @('pnpm', 'completion', 'pwsh'),
+        @('javm', 'completion', 'powershell'),
         @('starship', 'init', 'powershell', '--print-full-init')
     )) {
     $f = Get-ProfileCachedScript $c[0] $c[1..($c.Count - 1)]
     if ($f) { . $f }
 }
 
-# Per-session output (temp paths), so this can't be cached.
+# Per-session output (temp paths), so these can't be cached.
 fnm env --use-on-cd --corepack-enabled | Out-String | Invoke-Expression
+Invoke-Expression "$(javm init pwsh)"
